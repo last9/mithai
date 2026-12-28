@@ -444,9 +444,14 @@ async def test_subscription_refresher_runs_refresh_off_the_event_loop():
 
 @pytest.fixture
 def mcp_http_server():
-    """Serve one canned (status, content type, body) reply per test over real HTTP."""
+    """Serve one canned (status, content type, body) reply per test over real HTTP.
+
+    With `hold_open` set, the body is sent without a length and the stream stays open until
+    teardown, like an SSE server that does not close after the final response.
+    """
     reply: dict = {}
     seen: list[dict] = []
+    release = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -457,9 +462,13 @@ def mcp_http_server():
             body = reply["body"].encode()
             self.send_response(reply["status"])
             self.send_header("Content-Type", reply["content_type"])
-            self.send_header("Content-Length", str(len(body)))
+            if not reply.get("hold_open"):
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            if reply.get("hold_open"):
+                self.wfile.flush()
+                release.wait(timeout=10)
 
         def log_message(self, *args):
             pass
@@ -468,6 +477,7 @@ def mcp_http_server():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}/mcp", reply, seen
+    release.set()
     server.shutdown()
     server.server_close()
 
@@ -492,6 +502,20 @@ def test_default_transport_reads_response_from_event_stream(mcp_http_server):
             'event: message\ndata: {"jsonrpc": "2.0", "id": 1,\n'
             'data: "result": {"events": [], "cursor": "c-1"}}\n\n'
         ),
+    )
+
+    assert MCPEventsClient(url).events_poll("example.alert")["cursor"] == "c-1"
+
+
+def test_default_transport_returns_before_event_stream_closes(mcp_http_server, monkeypatch):
+    # A hang fails fast instead of waiting out the 30 s default.
+    monkeypatch.setattr("mithai.core.mcp_events.DEFAULT_REQUEST_TIMEOUT", timedelta(seconds=2))
+    url, reply, _ = mcp_http_server
+    reply.update(
+        status=200,
+        content_type="text/event-stream",
+        hold_open=True,
+        body='data: {"jsonrpc": "2.0", "id": 1, "result": {"cursor": "c-1"}}\n\n',
     )
 
     assert MCPEventsClient(url).events_poll("example.alert")["cursor"] == "c-1"

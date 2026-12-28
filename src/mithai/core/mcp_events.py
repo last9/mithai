@@ -13,7 +13,9 @@ import asyncio
 import json
 import logging
 import random
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -119,12 +121,16 @@ class MCPEventsClient:
         self._headers = build_events_headers(headers)
         self._transport = transport or _default_transport
         self._request_id = 0
+        # The refresher calls concurrently; ids must stay unique to match SSE replies.
+        self._request_id_lock = threading.Lock()
 
     def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        self._request_id += 1
+        with self._request_id_lock:
+            self._request_id += 1
+            request_id = self._request_id
         envelope: dict[str, Any] = {
             "jsonrpc": "2.0",
-            "id": self._request_id,
+            "id": request_id,
             "method": method,
             "params": params,
         }
@@ -218,6 +224,10 @@ def _name_header_value(name: str) -> str:
     return name
 
 
+# Sorts an unparseable grant ahead of every real deadline.
+_EARLIEST = datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _parse_iso8601(raw: str) -> datetime | None:
     normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
@@ -231,8 +241,9 @@ class SubscriptionRefresher:
     """Refreshes active MCP Event subscriptions before their `refreshBefore` deadline.
 
     `refresh_margin` is how far ahead of the deadline a refresh fires; keep it above the
-    loop's poll interval plus jitter plus the transport timeout, so a slow cycle still lands
-    before the subscription lapses. A grant this refresher received is refreshed at the latest
+    loop's poll interval plus jitter plus the transport timeout times
+    ceil(due subscriptions / `max_concurrent_refreshes`), so a slow cycle still lands before
+    the subscription lapses. A grant this refresher received is refreshed at the latest
     halfway through its lifetime, so a grant shorter than the margin is not due on every poll.
     """
 
@@ -242,11 +253,15 @@ class SubscriptionRefresher:
         now_fn: Callable[[], datetime] | None = None,
         jitter_seconds: float = 5.0,
         refresh_margin: timedelta = timedelta(minutes=2),
+        max_concurrent_refreshes: int = 8,
     ) -> None:
+        if max_concurrent_refreshes < 1:
+            raise ValueError("max_concurrent_refreshes must be at least 1")
         self._client = client
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
         self._jitter_seconds = jitter_seconds
         self._refresh_margin = refresh_margin
+        self._max_concurrent_refreshes = max_concurrent_refreshes
         self._subscriptions: dict[str, SubscriptionState] = {}
         # When each subscription's current grant was received; unknown for tracked grants.
         self._granted_at: dict[str, datetime] = {}
@@ -259,9 +274,10 @@ class SubscriptionRefresher:
         self._subscriptions.pop(subscription_id, None)
         self._granted_at.pop(subscription_id, None)
 
-    def _is_due(self, state: SubscriptionState, now: datetime) -> bool:
+    def _due_deadline(self, state: SubscriptionState, now: datetime) -> datetime | None:
+        """Return the deadline of a subscription due for refresh, or None if it is not due."""
         if state.refresh_before is None:
-            return False
+            return None
         deadline = _parse_iso8601(state.refresh_before)
         if deadline is None:
             # Refreshing is idempotent, so an unreadable grant is refreshed rather than lapsed.
@@ -270,30 +286,36 @@ class SubscriptionRefresher:
                 state.refresh_before,
                 state.id,
             )
-            return True
+            return _EARLIEST
         lead = self._refresh_margin
         granted_at = self._granted_at.get(state.id)
         if granted_at is not None:
             lead = min(lead, (deadline - granted_at) / 2)
-        return now >= deadline - lead
+        return deadline if now >= deadline - lead else None
 
     def refresh_due(self) -> list[str]:
-        """Synchronously refresh subscriptions within `refresh_margin` of `refreshBefore`."""
+        """Refresh subscriptions within `refresh_margin` of `refreshBefore`, blocking until done.
+
+        Due subscriptions are refreshed concurrently, earliest deadline first, so one slow
+        server response does not push the others past their deadlines.
+        """
         now = self._now()
+        due = sorted(
+            (deadline, sub_id, state)
+            for sub_id, state in list(self._subscriptions.items())
+            if (deadline := self._due_deadline(state, now)) is not None
+        )
+        if not due:
+            return []
+        workers = min(len(due), self._max_concurrent_refreshes)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (sub_id, state, pool.submit(self._refresh, state)) for _, sub_id, state in due
+            ]
         refreshed: list[str] = []
-        for sub_id, state in list(self._subscriptions.items()):
-            if not self._is_due(state, now):
-                continue
+        for sub_id, state, future in futures:
             try:
-                res = self._client.events_subscribe(
-                    name=state.name,
-                    callback_url=state.callback_url,
-                    secret=state.secret,
-                    arguments=state.arguments,
-                    cursor=state.cursor,
-                    ttl_ms=state.ttl_ms,
-                    no_expiry=state.no_expiry,
-                )
+                res, granted_at = future.result()
             except Exception:
                 logger.warning("Failed to refresh MCP event subscription %s", sub_id, exc_info=True)
                 continue
@@ -301,9 +323,22 @@ class SubscriptionRefresher:
                 state.refresh_before = res["refreshBefore"]
             if "cursor" in res:
                 state.cursor = res["cursor"]
-            self._granted_at[sub_id] = self._now()
+            self._granted_at[sub_id] = granted_at
             refreshed.append(sub_id)
         return refreshed
+
+    def _refresh(self, state: SubscriptionState) -> tuple[dict[str, Any], datetime]:
+        """Re-send `state`'s subscription; return the grant and when it was received."""
+        res = self._client.events_subscribe(
+            name=state.name,
+            callback_url=state.callback_url,
+            secret=state.secret,
+            arguments=state.arguments,
+            cursor=state.cursor,
+            ttl_ms=state.ttl_ms,
+            no_expiry=state.no_expiry,
+        )
+        return res, self._now()
 
     async def run_forever(
         self, stop_event: asyncio.Event, poll_interval_seconds: float = 15.0

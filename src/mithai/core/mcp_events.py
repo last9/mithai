@@ -15,7 +15,7 @@ import logging
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib import request as urllib_request
 
@@ -51,15 +51,21 @@ class MCPEventsError(RuntimeError):
 
 @dataclass
 class SubscriptionState:
-    """Tracks one active webhook subscription for automatic refresh."""
+    """Tracks one active webhook subscription for automatic refresh.
+
+    `refresh_before` is the server's latest grant; `None` means no expiry. `cursor` is the
+    last persisted watermark, re-sent on every refresh as SEP-3415 requires.
+    """
 
     id: str
     name: str
     callback_url: str
-    secret: str
-    refresh_before: str
+    secret: str = field(repr=False)
+    refresh_before: str | None
     arguments: dict[str, Any] = field(default_factory=dict)
     ttl_ms: int | None = None
+    no_expiry: bool = False
+    cursor: str | None = None
 
 
 def _default_transport(
@@ -184,8 +190,6 @@ def _name_header_value(name: str) -> str:
 
 
 def _parse_iso8601(raw: str) -> datetime | None:
-    if not raw:
-        return None
     normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         dt = datetime.fromisoformat(normalized)
@@ -195,17 +199,24 @@ def _parse_iso8601(raw: str) -> datetime | None:
 
 
 class SubscriptionRefresher:
-    """Refreshes active MCP Event subscriptions before their `refreshBefore` deadline."""
+    """Refreshes active MCP Event subscriptions before their `refreshBefore` deadline.
+
+    `refresh_margin` is how far ahead of the deadline a refresh fires; keep it above the
+    loop's poll interval plus jitter plus the transport timeout, so a slow cycle still lands
+    before the subscription lapses.
+    """
 
     def __init__(
         self,
         client: MCPEventsClient,
         now_fn: Callable[[], datetime] | None = None,
         jitter_seconds: float = 5.0,
+        refresh_margin: timedelta = timedelta(minutes=2),
     ) -> None:
         self._client = client
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
         self._jitter_seconds = jitter_seconds
+        self._refresh_margin = refresh_margin
         self._subscriptions: dict[str, SubscriptionState] = {}
 
     def track(self, state: SubscriptionState) -> None:
@@ -214,13 +225,26 @@ class SubscriptionRefresher:
     def untrack(self, subscription_id: str) -> None:
         self._subscriptions.pop(subscription_id, None)
 
+    def _is_due(self, state: SubscriptionState, now: datetime) -> bool:
+        if state.refresh_before is None:
+            return False
+        deadline = _parse_iso8601(state.refresh_before)
+        if deadline is None:
+            # Refreshing is idempotent, so an unreadable grant is refreshed rather than lapsed.
+            logger.warning(
+                "Unparseable refreshBefore %r for MCP event subscription %s",
+                state.refresh_before,
+                state.id,
+            )
+            return True
+        return now >= deadline - self._refresh_margin
+
     def refresh_due(self) -> list[str]:
-        """Synchronously refresh any subscription whose `refreshBefore` has passed."""
+        """Synchronously refresh subscriptions within `refresh_margin` of `refreshBefore`."""
         now = self._now()
         refreshed: list[str] = []
         for sub_id, state in list(self._subscriptions.items()):
-            deadline = _parse_iso8601(state.refresh_before)
-            if deadline is None or now < deadline:
+            if not self._is_due(state, now):
                 continue
             try:
                 res = self._client.events_subscribe(
@@ -228,13 +252,18 @@ class SubscriptionRefresher:
                     callback_url=state.callback_url,
                     secret=state.secret,
                     arguments=state.arguments,
+                    cursor=state.cursor,
                     ttl_ms=state.ttl_ms,
+                    no_expiry=state.no_expiry,
                 )
-                if new_refresh := res.get("refreshBefore"):
-                    state.refresh_before = str(new_refresh)
-                refreshed.append(sub_id)
             except Exception:
                 logger.warning("Failed to refresh MCP event subscription %s", sub_id, exc_info=True)
+                continue
+            if "refreshBefore" in res:
+                state.refresh_before = res["refreshBefore"]
+            if "cursor" in res:
+                state.cursor = res["cursor"]
+            refreshed.append(sub_id)
         return refreshed
 
     async def run_forever(
@@ -242,7 +271,8 @@ class SubscriptionRefresher:
     ) -> None:
         """Background loop that periodically refreshes due subscriptions with jitter."""
         while not stop_event.is_set():
-            self.refresh_due()
+            # The transport is synchronous HTTP; keep it off the event loop.
+            await asyncio.to_thread(self.refresh_due)
             delay = poll_interval_seconds + random.uniform(0, self._jitter_seconds)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=delay)

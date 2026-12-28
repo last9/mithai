@@ -278,6 +278,24 @@ def test_subscription_refresher_stops_refreshing_after_no_expiry_grant():
     assert len(calls) == 1
 
 
+def test_subscription_refresher_schedules_short_grant_from_issuance():
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    clock = [now]
+    calls: list[dict] = []
+    # A 60-second grant sits inside the 2-minute margin from the moment it is issued.
+    client = _client(calls, {"refreshBefore": _iso(now + timedelta(seconds=60))})
+    refresher = SubscriptionRefresher(client, now_fn=lambda: clock[0])
+    refresher.track(_state(_iso(now)))
+
+    assert refresher.refresh_due() == ["sub-1"]
+    assert refresher.refresh_due() == []
+    clock[0] = now + timedelta(seconds=29)
+    assert refresher.refresh_due() == []
+    clock[0] = now + timedelta(seconds=30)
+    assert refresher.refresh_due() == ["sub-1"]
+    assert len(calls) == 2
+
+
 def test_subscription_state_repr_hides_secret():
     assert "whsec_abc" not in repr(_state(None))
 

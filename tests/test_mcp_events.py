@@ -343,7 +343,7 @@ def test_subscription_refresher_bounds_concurrent_refreshes():
             in_flight[0] -= 1
         return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
 
-    refresher = _tracked_refresher(transport, 6, max_concurrent_refreshes=2)
+    refresher = _tracked_refresher(transport, 6, concurrent_refreshes=2)
 
     assert len(refresher.refresh_due()) == 6
     assert peak[0] == 2
@@ -356,7 +356,7 @@ def test_subscription_refresher_refreshes_earliest_deadline_first():
         names.append(payload["params"]["name"])
         return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
 
-    refresher = _tracked_refresher(transport, 3, max_concurrent_refreshes=1)
+    refresher = _tracked_refresher(transport, 3, concurrent_refreshes=1)
     refresher.refresh_due()
 
     assert names == ["example.alert0", "example.alert1", "example.alert2"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import threading
 from collections.abc import Callable
@@ -28,6 +29,8 @@ MCP_EVENTS_PROTOCOL_VERSION = "2026-07-28"
 MCP_PROTOCOL_VERSION_HEADER = "Mcp-Protocol-Version"
 MCP_METHOD_HEADER = "Mcp-Method"
 MCP_NAME_HEADER = "Mcp-Name"
+
+DEFAULT_REQUEST_TIMEOUT = timedelta(seconds=30)
 
 
 def build_events_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -77,7 +80,9 @@ def _default_transport(
     body = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib_request.urlopen(req, timeout=30) as resp:  # noqa: S310
+        with urllib_request.urlopen(  # noqa: S310
+            req, timeout=DEFAULT_REQUEST_TIMEOUT.total_seconds()
+        ) as resp:
             content_type = resp.headers.get_content_type()
             raw = resp.read().decode("utf-8")
     except urllib_error.HTTPError as exc:
@@ -241,10 +246,13 @@ class SubscriptionRefresher:
     """Refreshes active MCP Event subscriptions before their `refreshBefore` deadline.
 
     `refresh_margin` is how far ahead of the deadline a refresh fires; keep it above the
-    loop's poll interval plus jitter plus the transport timeout times
-    ceil(due subscriptions / `max_concurrent_refreshes`), so a slow cycle still lands before
-    the subscription lapses. A grant this refresher received is refreshed at the latest
+    loop's poll interval plus jitter plus `request_timeout`, so a slow cycle still lands
+    before the subscription lapses. A grant this refresher received is refreshed at the latest
     halfway through its lifetime, so a grant shorter than the margin is not due on every poll.
+
+    Due subscriptions are refreshed on `concurrent_refreshes` workers, raised when a deeper
+    queue would otherwise start a request at or after its deadline, assuming every request
+    takes the full `request_timeout`.
     """
 
     def __init__(
@@ -253,15 +261,19 @@ class SubscriptionRefresher:
         now_fn: Callable[[], datetime] | None = None,
         jitter_seconds: float = 5.0,
         refresh_margin: timedelta = timedelta(minutes=2),
-        max_concurrent_refreshes: int = 8,
+        concurrent_refreshes: int = 8,
+        request_timeout: timedelta = DEFAULT_REQUEST_TIMEOUT,
     ) -> None:
-        if max_concurrent_refreshes < 1:
-            raise ValueError("max_concurrent_refreshes must be at least 1")
+        if concurrent_refreshes < 1:
+            raise ValueError("concurrent_refreshes must be at least 1")
+        if request_timeout <= timedelta(0):
+            raise ValueError("request_timeout must be positive")
         self._client = client
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
         self._jitter_seconds = jitter_seconds
         self._refresh_margin = refresh_margin
-        self._max_concurrent_refreshes = max_concurrent_refreshes
+        self._concurrent_refreshes = concurrent_refreshes
+        self._request_timeout = request_timeout
         self._subscriptions: dict[str, SubscriptionState] = {}
         # When each subscription's current grant was received; unknown for tracked grants.
         self._granted_at: dict[str, datetime] = {}
@@ -293,6 +305,23 @@ class SubscriptionRefresher:
             lead = min(lead, (deadline - granted_at) / 2)
         return deadline if now >= deadline - lead else None
 
+    def _worker_count(self, deadlines: list[datetime], now: datetime) -> int:
+        """Return the workers needed so each queued request starts before its deadline.
+
+        `deadlines` is the queue in order. With W workers and every request taking the full
+        `request_timeout` T, the request at position i starts at now + (i // W) * T. A deadline
+        that has already passed cannot be met, so it does not add workers.
+        """
+        workers = min(len(deadlines), self._concurrent_refreshes)
+        for position, deadline in enumerate(deadlines):
+            remaining = deadline - now
+            if remaining <= timedelta(0):
+                continue
+            # Batches can start at 0, T, 2T, ... strictly before the deadline.
+            batches = math.ceil(remaining / self._request_timeout)
+            workers = max(workers, math.ceil((position + 1) / batches))
+        return workers
+
     def refresh_due(self) -> list[str]:
         """Refresh subscriptions within `refresh_margin` of `refreshBefore`, blocking until done.
 
@@ -307,7 +336,7 @@ class SubscriptionRefresher:
         )
         if not due:
             return []
-        workers = min(len(due), self._max_concurrent_refreshes)
+        workers = self._worker_count([deadline for deadline, _, _ in due], now)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 (sub_id, state, pool.submit(self._refresh, state)) for _, sub_id, state in due

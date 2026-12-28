@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -294,6 +295,70 @@ def test_subscription_refresher_schedules_short_grant_from_issuance():
     clock[0] = now + timedelta(seconds=30)
     assert refresher.refresh_due() == ["sub-1"]
     assert len(calls) == 2
+
+
+def _tracked_refresher(transport, count: int, **kwargs) -> SubscriptionRefresher:
+    client = MCPEventsClient("https://mcp.example.com/mcp", transport=transport)
+    refresher = SubscriptionRefresher(client, **kwargs)
+    # Tracked latest deadline first, so call order shows whether the earliest goes first.
+    for i in reversed(range(count)):
+        refresher.track(
+            SubscriptionState(
+                id=f"sub-{i}",
+                name=f"example.alert{i}",
+                callback_url="https://agent.example.com/hook",
+                secret="whsec_abc",
+                refresh_before=_iso(datetime(2000, 1, 1, 0, i, tzinfo=timezone.utc)),
+            )
+        )
+    return refresher
+
+
+def test_subscription_refresher_does_not_wait_on_one_slow_refresh():
+    count = 5
+    # Each request blocks until all have started: a serial refresher breaks the barrier.
+    all_started = threading.Barrier(count, timeout=5)
+
+    def transport(url, headers, payload):
+        all_started.wait()
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
+
+    refresher = _tracked_refresher(transport, count)
+
+    assert sorted(refresher.refresh_due()) == [f"sub-{i}" for i in range(count)]
+
+
+def test_subscription_refresher_bounds_concurrent_refreshes():
+    lock = threading.Lock()
+    in_flight = [0]
+    peak = [0]
+
+    def transport(url, headers, payload):
+        with lock:
+            in_flight[0] += 1
+            peak[0] = max(peak[0], in_flight[0])
+        time.sleep(0.05)
+        with lock:
+            in_flight[0] -= 1
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
+
+    refresher = _tracked_refresher(transport, 6, max_concurrent_refreshes=2)
+
+    assert len(refresher.refresh_due()) == 6
+    assert peak[0] == 2
+
+
+def test_subscription_refresher_refreshes_earliest_deadline_first():
+    names: list[str] = []
+
+    def transport(url, headers, payload):
+        names.append(payload["params"]["name"])
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
+
+    refresher = _tracked_refresher(transport, 3, max_concurrent_refreshes=1)
+    refresher.refresh_due()
+
+    assert names == ["example.alert0", "example.alert1", "example.alert2"]
 
 
 def test_subscription_state_repr_hides_secret():

@@ -15,7 +15,7 @@ import logging
 import math
 import random
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -83,7 +83,10 @@ def _default_transport(
         with urllib_request.urlopen(  # noqa: S310
             req, timeout=DEFAULT_REQUEST_TIMEOUT.total_seconds()
         ) as resp:
-            content_type = resp.headers.get_content_type()
+            if resp.headers.get_content_type() == "text/event-stream":
+                # The server may keep the stream open after the response, so stop reading there.
+                lines = (line.decode("utf-8") for line in resp)
+                return _response_from_event_stream(lines, payload["id"])
             raw = resp.read().decode("utf-8")
     except urllib_error.HTTPError as exc:
         # Transport-level rejections (e.g. HeaderMismatch on 400) carry a JSON-RPC error body.
@@ -94,20 +97,25 @@ def _default_transport(
         if not isinstance(error_body, dict) or "error" not in error_body:
             raise
         return error_body
-    if content_type == "text/event-stream":
-        return _response_from_event_stream(raw, payload["id"])
     return json.loads(raw)
 
 
-def _response_from_event_stream(raw: str, request_id: Any) -> dict[str, Any]:
-    """Return the JSON-RPC response to `request_id` from an SSE body, skipping notifications."""
-    for event in raw.replace("\r\n", "\n").split("\n\n"):
-        data = "\n".join(
-            line[5:].removeprefix(" ") for line in event.split("\n") if line.startswith("data:")
-        )
-        if not data:
+def _response_from_event_stream(lines: Iterable[str], request_id: Any) -> dict[str, Any]:
+    """Return the JSON-RPC response to `request_id` from SSE lines, skipping notifications.
+
+    Each event is parsed as soon as its terminating blank line arrives, so the caller can stop
+    reading a stream the server leaves open.
+    """
+    data: list[str] = []
+    for line in lines:
+        line = line.rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
             continue
-        message = json.loads(data)
+        if line or not data:
+            continue
+        message = json.loads("\n".join(data))
+        data = []
         if isinstance(message, dict) and message.get("id") == request_id:
             return message
     raise ValueError(f"event stream ended without a response to request {request_id!r}")

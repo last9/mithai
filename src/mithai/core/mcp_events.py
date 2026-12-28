@@ -86,22 +86,27 @@ def _default_transport(
     deadline = time.monotonic() + timeout
     try:
         with urllib_request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            chunks = _read_until(resp, deadline)
-            if resp.headers.get_content_type() == "text/event-stream":
-                # The server may keep the stream open after the response, so stop reading there.
-                lines = (line.decode("utf-8") for line in _split_lines(chunks))
-                return _response_from_event_stream(lines, payload["id"])
-            raw = b"".join(chunks).decode("utf-8")
+            return _read_response(resp, deadline, payload["id"])
     except urllib_error.HTTPError as exc:
         # Transport-level rejections (e.g. HeaderMismatch on 400) carry a JSON-RPC error body.
-        try:
-            error_body = json.loads(exc.read().decode("utf-8"))
-        except ValueError:
-            raise exc from None
+        with exc:
+            try:
+                error_body = _read_response(exc.fp, deadline, payload["id"])
+            except ValueError:
+                raise exc from None
         if not isinstance(error_body, dict) or "error" not in error_body:
             raise
         return error_body
-    return json.loads(raw)
+
+
+def _read_response(resp: Any, deadline: float, request_id: Any) -> Any:
+    """Parse a JSON or SSE response body, bounding the whole read by `deadline`."""
+    chunks = _read_until(resp, deadline)
+    if resp.headers.get_content_type() == "text/event-stream":
+        # The server may keep the stream open after the response, so stop reading there.
+        lines = (line.decode("utf-8") for line in _split_lines(chunks))
+        return _response_from_event_stream(lines, request_id)
+    return json.loads(b"".join(chunks).decode("utf-8"))
 
 
 def _read_until(resp: Any, deadline: float) -> Iterator[bytes]:

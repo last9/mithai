@@ -265,6 +265,26 @@ def test_subscription_refresher_resends_and_advances_cursor():
     assert state.refresh_before == _iso(now + timedelta(hours=1))
 
 
+def test_subscription_refresher_resends_replay_limit():
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    calls: list[dict] = []
+    client = _client(calls, {"id": "sub-1", "refreshBefore": _iso(now + timedelta(hours=1))})
+    client.events_subscribe(
+        "example.alert",
+        "https://agent.example.com/hook",
+        "whsec_abc",
+        cursor="c-stale",
+        max_age_ms=300000,
+    )
+    refresher = SubscriptionRefresher(client, now_fn=lambda: now)
+    refresher.track(_state(_iso(now), cursor="c-stale", max_age_ms=300000))
+
+    refresher.refresh_due()
+
+    # A refresh from a stale cursor must keep the caller's replay bound, not the server default.
+    assert [c["payload"]["params"]["maxAgeMs"] for c in calls] == [300000, 300000]
+
+
 def test_subscription_refresher_stops_refreshing_after_no_expiry_grant():
     now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
     calls: list[dict] = []

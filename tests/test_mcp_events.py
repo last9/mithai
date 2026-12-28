@@ -76,7 +76,11 @@ def test_events_poll_sends_cursor_and_limits():
     )
 
     # A null cursor means "start from now", so it is sent explicitly.
-    assert calls[0]["payload"]["params"] == {"name": "example.alert", "arguments": {}, "cursor": None}
+    assert calls[0]["payload"]["params"] == {
+        "name": "example.alert",
+        "arguments": {},
+        "cursor": None,
+    }
     assert calls[1]["payload"]["params"] == {
         "name": "example.alert",
         "arguments": {"severity": "high"},

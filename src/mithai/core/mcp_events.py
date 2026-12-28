@@ -1,7 +1,8 @@
 """Last9-agnostic MCP Events client (protocol version 2026-07-28).
 
 Supports:
-- Negotiating `Mcp-Protocol-Version: 2026-07-28` on JSON-RPC HTTP requests.
+- Negotiating `Mcp-Protocol-Version: 2026-07-28` on JSON-RPC HTTP requests, with the
+  `Mcp-Method` / `Mcp-Name` routing headers SEP-3415 requires on Streamable HTTP.
 - `events/list`, `events/poll`, `events/subscribe`, and `events/unsubscribe`.
 - Automatic subscription refresh before `refreshBefore`.
 """
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 MCP_EVENTS_PROTOCOL_VERSION = "2026-07-28"
 MCP_PROTOCOL_VERSION_HEADER = "Mcp-Protocol-Version"
+MCP_METHOD_HEADER = "Mcp-Method"
+MCP_NAME_HEADER = "Mcp-Name"
 
 
 def build_events_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -59,7 +62,9 @@ class SubscriptionState:
     ttl_ms: int | None = None
 
 
-def _default_transport(url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+def _default_transport(
+    url: str, headers: dict[str, str], payload: dict[str, Any]
+) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(url, data=body, headers=headers, method="POST")
     with urllib_request.urlopen(req, timeout=30) as resp:  # noqa: S310
@@ -80,15 +85,18 @@ class MCPEventsClient:
         self._transport = transport or _default_transport
         self._request_id = 0
 
-    def _call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self._request_id += 1
         envelope: dict[str, Any] = {
             "jsonrpc": "2.0",
             "id": self._request_id,
             "method": method,
-            "params": params or {},
+            "params": params,
         }
-        response = self._transport(self._endpoint_url, dict(self._headers), envelope)
+        headers = {**self._headers, MCP_METHOD_HEADER: method}
+        if "name" in params:
+            headers[MCP_NAME_HEADER] = _name_header_value(params["name"])
+        response = self._transport(self._endpoint_url, headers, envelope)
         if "error" in response and response["error"] is not None:
             err = response["error"]
             raise MCPEventsError(
@@ -110,16 +118,15 @@ class MCPEventsClient:
         name: str,
         arguments: dict[str, Any] | None = None,
         cursor: str | None = None,
-        since: str | None = None,
+        max_age_ms: int | None = None,
+        max_events: int | None = None,
     ) -> dict[str, Any]:
-        """Poll occurrences for an event type."""
-        params: dict[str, Any] = {"name": name}
-        if arguments:
-            params["arguments"] = arguments
-        if cursor:
-            params["cursor"] = cursor
-        if since:
-            params["since"] = since
+        """Poll occurrences for an event type; a `None` cursor starts from now."""
+        params: dict[str, Any] = {"name": name, "arguments": arguments or {}, "cursor": cursor}
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        if max_events is not None:
+            params["maxEvents"] = max_events
         return self._call("events/poll", params)
 
     def events_subscribe(
@@ -128,32 +135,52 @@ class MCPEventsClient:
         callback_url: str,
         secret: str,
         arguments: dict[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
         ttl_ms: int | None = None,
-        subscription_id: str | None = None,
-        since: str | None = None,
+        no_expiry: bool = False,
     ) -> dict[str, Any]:
-        """Create or refresh a webhook subscription."""
+        """Create or refresh the webhook subscription keyed by (name, arguments, callback_url).
+
+        `ttl_ms` suggests a lifetime (omitted: server default); `no_expiry` requests none.
+        """
+        if no_expiry and ttl_ms is not None:
+            raise ValueError("ttl_ms and no_expiry are mutually exclusive")
         params: dict[str, Any] = {
             "name": name,
+            "arguments": arguments or {},
             "delivery": {
                 "mode": "webhook",
                 "url": callback_url,
                 "secret": secret,
             },
+            "cursor": cursor,
         }
-        if subscription_id:
-            params["id"] = subscription_id
-        if arguments:
-            params["arguments"] = arguments
-        if ttl_ms is not None and ttl_ms > 0:
+        if max_age_ms is not None:
+            params["maxAgeMs"] = max_age_ms
+        if no_expiry:
+            params["ttlMs"] = None
+        elif ttl_ms is not None:
             params["ttlMs"] = ttl_ms
-        if since:
-            params["since"] = since
         return self._call("events/subscribe", params)
 
-    def events_unsubscribe(self, subscription_id: str) -> dict[str, Any]:
-        """Remove an active webhook subscription."""
-        return self._call("events/unsubscribe", {"id": subscription_id})
+    def events_unsubscribe(
+        self,
+        name: str,
+        callback_url: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Remove the webhook subscription keyed by (name, arguments, callback_url)."""
+        params = {"name": name, "arguments": arguments or {}, "delivery": {"url": callback_url}}
+        return self._call("events/unsubscribe", params)
+
+
+def _name_header_value(name: str) -> str:
+    # SEP-2243 defines a Base64 sentinel for names that are not plain ASCII; until it is
+    # implemented here, refuse rather than send a header the server would reject.
+    if not name.isascii() or not name.isprintable():
+        raise ValueError(f"event name {name!r} cannot be sent as a plain ASCII Mcp-Name header")
+    return name
 
 
 def _parse_iso8601(raw: str) -> datetime | None:
@@ -202,7 +229,6 @@ class SubscriptionRefresher:
                     secret=state.secret,
                     arguments=state.arguments,
                     ttl_ms=state.ttl_ms,
-                    subscription_id=state.id,
                 )
                 if new_refresh := res.get("refreshBefore"):
                     state.refresh_before = str(new_refresh)
@@ -211,7 +237,9 @@ class SubscriptionRefresher:
                 logger.warning("Failed to refresh MCP event subscription %s", sub_id, exc_info=True)
         return refreshed
 
-    async def run_forever(self, stop_event: asyncio.Event, poll_interval_seconds: float = 15.0) -> None:
+    async def run_forever(
+        self, stop_event: asyncio.Event, poll_interval_seconds: float = 15.0
+    ) -> None:
         """Background loop that periodically refreshes due subscriptions with jitter."""
         while not stop_event.is_set():
             self.refresh_due()

@@ -232,7 +232,8 @@ class SubscriptionRefresher:
 
     `refresh_margin` is how far ahead of the deadline a refresh fires; keep it above the
     loop's poll interval plus jitter plus the transport timeout, so a slow cycle still lands
-    before the subscription lapses.
+    before the subscription lapses. A grant this refresher received is refreshed at the latest
+    halfway through its lifetime, so a grant shorter than the margin is not due on every poll.
     """
 
     def __init__(
@@ -247,12 +248,16 @@ class SubscriptionRefresher:
         self._jitter_seconds = jitter_seconds
         self._refresh_margin = refresh_margin
         self._subscriptions: dict[str, SubscriptionState] = {}
+        # When each subscription's current grant was received; unknown for tracked grants.
+        self._granted_at: dict[str, datetime] = {}
 
     def track(self, state: SubscriptionState) -> None:
         self._subscriptions[state.id] = state
+        self._granted_at.pop(state.id, None)
 
     def untrack(self, subscription_id: str) -> None:
         self._subscriptions.pop(subscription_id, None)
+        self._granted_at.pop(subscription_id, None)
 
     def _is_due(self, state: SubscriptionState, now: datetime) -> bool:
         if state.refresh_before is None:
@@ -266,7 +271,11 @@ class SubscriptionRefresher:
                 state.id,
             )
             return True
-        return now >= deadline - self._refresh_margin
+        lead = self._refresh_margin
+        granted_at = self._granted_at.get(state.id)
+        if granted_at is not None:
+            lead = min(lead, (deadline - granted_at) / 2)
+        return now >= deadline - lead
 
     def refresh_due(self) -> list[str]:
         """Synchronously refresh subscriptions within `refresh_margin` of `refreshBefore`."""
@@ -292,6 +301,7 @@ class SubscriptionRefresher:
                 state.refresh_before = res["refreshBefore"]
             if "cursor" in res:
                 state.cursor = res["cursor"]
+            self._granted_at[sub_id] = self._now()
             refreshed.append(sub_id)
         return refreshed
 

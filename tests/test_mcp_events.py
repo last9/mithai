@@ -24,39 +24,125 @@ def _recording_transport(calls: list[dict], response: dict):
     return transport
 
 
-def test_events_client_negotiates_protocol_version_and_rpcs():
-    calls: list[dict] = []
-    client = MCPEventsClient(
+def _client(calls: list[dict], result: dict | None = None) -> MCPEventsClient:
+    return MCPEventsClient(
         "https://mcp.example.com/mcp",
         headers={"Authorization": "Bearer tok"},
-        transport=_recording_transport(calls, {"jsonrpc": "2.0", "id": 1, "result": {"events": []}}),
+        transport=_recording_transport(calls, {"jsonrpc": "2.0", "id": 1, "result": result or {}}),
     )
 
+
+def test_events_client_negotiates_protocol_version_and_routing_headers():
+    calls: list[dict] = []
+    client = _client(calls)
+
     client.events_list()
-    client.events_poll("example.alert", arguments={"severity": "high"}, since="2026-12-28T09:30:00Z")
+    client.events_poll("example.alert")
+    client.events_subscribe("example.alert", "https://agent.example.com/hook", "whsec_abc")
+    client.events_unsubscribe("example.alert", "https://agent.example.com/hook")
+
+    for call in calls:
+        assert call["headers"][MCP_PROTOCOL_VERSION_HEADER] == MCP_EVENTS_PROTOCOL_VERSION
+        assert call["headers"]["Authorization"] == "Bearer tok"
+        assert call["headers"]["Mcp-Method"] == call["payload"]["method"]
+    assert [c["payload"]["method"] for c in calls] == [
+        "events/list",
+        "events/poll",
+        "events/subscribe",
+        "events/unsubscribe",
+    ]
+    # SEP-3415: events/list carries no Mcp-Name; every name-bearing request mirrors params.name.
+    assert "Mcp-Name" not in calls[0]["headers"]
+    assert [c["headers"]["Mcp-Name"] for c in calls[1:]] == ["example.alert"] * 3
+
+
+def test_events_client_rejects_non_ascii_event_name_header():
+    client = _client([])
+    with pytest.raises(ValueError, match="Mcp-Name"):
+        client.events_poll("alerte.créée")
+
+
+def test_events_poll_sends_cursor_and_limits():
+    calls: list[dict] = []
+    client = _client(calls)
+
+    client.events_poll("example.alert")
+    client.events_poll(
+        "example.alert",
+        arguments={"severity": "high"},
+        cursor="c-42",
+        max_age_ms=300000,
+        max_events=50,
+    )
+
+    # A null cursor means "start from now", so it is sent explicitly.
+    assert calls[0]["payload"]["params"] == {"name": "example.alert", "arguments": {}, "cursor": None}
+    assert calls[1]["payload"]["params"] == {
+        "name": "example.alert",
+        "arguments": {"severity": "high"},
+        "cursor": "c-42",
+        "maxAgeMs": 300000,
+        "maxEvents": 50,
+    }
+
+
+def test_events_subscribe_sends_key_cursor_and_ttl_without_client_id():
+    calls: list[dict] = []
+    client = _client(calls)
+
     client.events_subscribe(
         "example.alert",
         callback_url="https://agent.example.com/hook",
         secret="whsec_abc",
         arguments={"service": "api"},
+        cursor="c-7",
+        max_age_ms=300000,
         ttl_ms=3600000,
-        subscription_id="sub-1",
     )
-    client.events_unsubscribe("sub-1")
+    client.events_subscribe("example.alert", "https://agent.example.com/hook", "whsec_abc")
+    client.events_subscribe(
+        "example.alert", "https://agent.example.com/hook", "whsec_abc", no_expiry=True
+    )
 
-    assert len(calls) == 4
-    for call in calls:
-        assert call["headers"][MCP_PROTOCOL_VERSION_HEADER] == MCP_EVENTS_PROTOCOL_VERSION
-        assert call["headers"]["Authorization"] == "Bearer tok"
+    assert calls[0]["payload"]["params"] == {
+        "name": "example.alert",
+        "arguments": {"service": "api"},
+        "delivery": {
+            "mode": "webhook",
+            "url": "https://agent.example.com/hook",
+            "secret": "whsec_abc",
+        },
+        "cursor": "c-7",
+        "maxAgeMs": 300000,
+        "ttlMs": 3600000,
+    }
+    # Omitted ttlMs asks for the server default; explicit null asks for no expiry.
+    assert "ttlMs" not in calls[1]["payload"]["params"]
+    assert calls[1]["payload"]["params"]["cursor"] is None
+    assert calls[2]["payload"]["params"]["ttlMs"] is None
 
-    assert calls[0]["payload"]["method"] == "events/list"
-    assert calls[1]["payload"]["method"] == "events/poll"
-    assert calls[1]["payload"]["params"]["since"] == "2026-12-28T09:30:00Z"
-    assert calls[2]["payload"]["method"] == "events/subscribe"
-    assert calls[2]["payload"]["params"]["id"] == "sub-1"
-    assert calls[2]["payload"]["params"]["delivery"]["mode"] == "webhook"
-    assert calls[3]["payload"]["method"] == "events/unsubscribe"
-    assert calls[3]["payload"]["params"] == {"id": "sub-1"}
+
+def test_events_subscribe_rejects_ttl_with_no_expiry():
+    client = _client([])
+    with pytest.raises(ValueError):
+        client.events_subscribe(
+            "example.alert", "https://agent.example.com/hook", "whsec_abc", ttl_ms=1, no_expiry=True
+        )
+
+
+def test_events_unsubscribe_addresses_subscription_key_not_id():
+    calls: list[dict] = []
+    client = _client(calls)
+
+    client.events_unsubscribe(
+        "example.alert", "https://agent.example.com/hook", arguments={"service": "api"}
+    )
+
+    assert calls[0]["payload"]["params"] == {
+        "name": "example.alert",
+        "arguments": {"service": "api"},
+        "delivery": {"url": "https://agent.example.com/hook"},
+    }
 
 
 def test_events_client_raises_on_jsonrpc_error():
@@ -107,4 +193,6 @@ def test_subscription_refresher_refreshes_only_due_subscriptions():
     refreshed = refresher.refresh_due()
     assert refreshed == ["sub-due"]
     assert len(calls) == 1
-    assert calls[0]["payload"]["params"]["id"] == "sub-due"
+    # The refresh re-sends the subscription key; the server-derived id is never input.
+    assert "id" not in calls[0]["payload"]["params"]
+    assert calls[0]["payload"]["params"]["name"] == "example.alert"

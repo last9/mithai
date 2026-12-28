@@ -59,7 +59,8 @@ class SubscriptionState:
     """Tracks one active webhook subscription for automatic refresh.
 
     `refresh_before` is the server's latest grant; `None` means no expiry. `cursor` is the
-    last persisted watermark, re-sent on every refresh as SEP-3415 requires.
+    last persisted watermark, re-sent on every refresh as SEP-3415 requires. `max_age_ms`
+    is re-sent too, so a refresh from a stale cursor keeps the caller's replay bound.
     """
 
     id: str
@@ -68,6 +69,7 @@ class SubscriptionState:
     secret: str = field(repr=False)
     refresh_before: str | None
     arguments: dict[str, Any] = field(default_factory=dict)
+    max_age_ms: int | None = None
     ttl_ms: int | None = None
     no_expiry: bool = False
     cursor: str | None = None
@@ -397,6 +399,7 @@ class SubscriptionRefresher:
             secret=state.secret,
             arguments=state.arguments,
             cursor=state.cursor,
+            max_age_ms=state.max_age_ms,
             ttl_ms=state.ttl_ms,
             no_expiry=state.no_expiry,
         )

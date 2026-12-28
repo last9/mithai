@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -300,3 +302,71 @@ async def test_subscription_refresher_runs_refresh_off_the_event_loop():
     await task
 
     assert refresh_threads[0] is not loop_thread
+
+
+@pytest.fixture
+def mcp_http_server():
+    """Serve one canned (status, content type, body) reply per test over real HTTP."""
+    reply: dict = {}
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            seen.append(
+                {"headers": dict(self.headers), "body": json.loads(self.rfile.read(length))}
+            )
+            body = reply["body"].encode()
+            self.send_response(reply["status"])
+            self.send_header("Content-Type", reply["content_type"])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/mcp", reply, seen
+    server.shutdown()
+    server.server_close()
+
+
+def test_default_transport_accepts_json_and_event_stream(mcp_http_server):
+    url, reply, seen = mcp_http_server
+    reply.update(status=200, content_type="application/json", body='{"id": 1, "result": {}}')
+
+    MCPEventsClient(url).events_list()
+
+    accept = {part.strip() for part in seen[0]["headers"]["Accept"].split(",")}
+    assert {"application/json", "text/event-stream"} <= accept
+
+
+def test_default_transport_reads_response_from_event_stream(mcp_http_server):
+    url, reply, _ = mcp_http_server
+    reply.update(
+        status=200,
+        content_type="text/event-stream",
+        body=(
+            'event: message\ndata: {"jsonrpc": "2.0", "method": "notifications/progress"}\n\n'
+            'event: message\ndata: {"jsonrpc": "2.0", "id": 1,\n'
+            'data: "result": {"events": [], "cursor": "c-1"}}\n\n'
+        ),
+    )
+
+    assert MCPEventsClient(url).events_poll("example.alert")["cursor"] == "c-1"
+
+
+def test_default_transport_surfaces_jsonrpc_error_from_http_400(mcp_http_server):
+    url, reply, _ = mcp_http_server
+    reply.update(
+        status=400,
+        content_type="application/json",
+        body='{"jsonrpc": "2.0", "id": 1, "error": {"code": -32020, "message": "HeaderMismatch"}}',
+    )
+
+    with pytest.raises(MCPEventsError) as exc:
+        MCPEventsClient(url).events_poll("example.alert")
+    assert exc.value.code == -32020

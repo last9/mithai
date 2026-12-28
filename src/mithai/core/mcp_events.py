@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def build_events_headers(extra_headers: dict[str, str] | None = None) -> dict[st
     """Return HTTP headers negotiating MCP Events protocol version 2026-07-28."""
     headers = {
         "Content-Type": "application/json",
-        "Accept": "application/json",
+        "Accept": "application/json, text/event-stream",
         MCP_PROTOCOL_VERSION_HEADER: MCP_EVENTS_PROTOCOL_VERSION,
     }
     if extra_headers:
@@ -73,8 +74,36 @@ def _default_transport(
 ) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(url, data=body, headers=headers, method="POST")
-    with urllib_request.urlopen(req, timeout=30) as resp:  # noqa: S310
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib_request.urlopen(req, timeout=30) as resp:  # noqa: S310
+            content_type = resp.headers.get_content_type()
+            raw = resp.read().decode("utf-8")
+    except urllib_error.HTTPError as exc:
+        # Transport-level rejections (e.g. HeaderMismatch on 400) carry a JSON-RPC error body.
+        try:
+            error_body = json.loads(exc.read().decode("utf-8"))
+        except ValueError:
+            raise exc from None
+        if not isinstance(error_body, dict) or "error" not in error_body:
+            raise
+        return error_body
+    if content_type == "text/event-stream":
+        return _response_from_event_stream(raw, payload["id"])
+    return json.loads(raw)
+
+
+def _response_from_event_stream(raw: str, request_id: Any) -> dict[str, Any]:
+    """Return the JSON-RPC response to `request_id` from an SSE body, skipping notifications."""
+    for event in raw.replace("\r\n", "\n").split("\n\n"):
+        data = "\n".join(
+            line[5:].removeprefix(" ") for line in event.split("\n") if line.startswith("data:")
+        )
+        if not data:
+            continue
+        message = json.loads(data)
+        if isinstance(message, dict) and message.get("id") == request_id:
+            return message
+    raise ValueError(f"event stream ended without a response to request {request_id!r}")
 
 
 class MCPEventsClient:

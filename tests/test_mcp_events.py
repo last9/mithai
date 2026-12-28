@@ -645,3 +645,69 @@ def test_default_transport_surfaces_jsonrpc_error_from_http_400(mcp_http_server)
     with pytest.raises(MCPEventsError) as exc:
         MCPEventsClient(url).events_poll("example.alert")
     assert exc.value.code == -32020
+
+
+_ERROR_JSON = '{"jsonrpc": "2.0", "id": 1, "error": {"code": -32020, "message": "HeaderMismatch"}}'
+_RESULT_JSON = '{"jsonrpc": "2.0", "id": 1, "result": {"cursor": "c-1"}}'
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "body"),
+    [
+        pytest.param(200, "application/json", _RESULT_JSON, id="json-200"),
+        pytest.param(400, "application/json", _ERROR_JSON, id="json-400"),
+        pytest.param(200, "text/event-stream", f"data: {_RESULT_JSON}\n\n", id="sse-200"),
+        pytest.param(400, "text/event-stream", f"data: {_ERROR_JSON}\n\n", id="sse-400"),
+    ],
+)
+def test_default_transport_reads_complete_body(mcp_http_server, status, content_type, body):
+    url, reply, _ = mcp_http_server
+    reply.update(status=status, content_type=content_type, body=body)
+
+    client = MCPEventsClient(url)
+    if status == 200:
+        assert client.events_poll("example.alert")["cursor"] == "c-1"
+    else:
+        with pytest.raises(MCPEventsError) as exc:
+            client.events_poll("example.alert")
+        assert exc.value.code == -32020
+
+
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize(
+    ("content_type", "chunk"),
+    [
+        pytest.param("application/json", "  ", id="json"),
+        pytest.param("text/event-stream", ": keepalive\n\n", id="sse"),
+    ],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param("silent", id="silent"),
+        pytest.param("trickling", id="trickling"),
+    ],
+)
+def test_default_transport_bounds_every_body_by_one_deadline(
+    mcp_http_server, monkeypatch, status, content_type, chunk, shape
+):
+    # A slow error body must not hold a request (e.g. an automatic refresh) past its deadline.
+    monkeypatch.setattr(
+        "mithai.core.mcp_events.DEFAULT_REQUEST_TIMEOUT", timedelta(milliseconds=100)
+    )
+    url, reply, _ = mcp_http_server
+    if shape == "silent":
+        reply.update(body="", trickle=(1, 5))
+    else:
+        # Every 25 ms is well inside the 100 ms timeout, so only a total deadline stops it.
+        reply.update(body=chunk, trickle=(20, 0.025))
+    reply.update(status=status, content_type=content_type)
+    if content_type == "text/event-stream":
+        reply["hold_open"] = True
+    else:
+        reply["content_length"] = 1000
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        MCPEventsClient(url).events_list()
+    assert time.monotonic() - started < 0.3

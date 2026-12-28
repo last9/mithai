@@ -14,7 +14,8 @@ import json
 import logging
 import random
 import threading
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ MCP_METHOD_HEADER = "Mcp-Method"
 MCP_NAME_HEADER = "Mcp-Name"
 
 DEFAULT_REQUEST_TIMEOUT = timedelta(seconds=30)
+_READ_CHUNK_BYTES = 64 * 1024
 
 
 def build_events_headers(extra_headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -80,15 +82,16 @@ def _default_transport(
 ) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(url, data=body, headers=headers, method="POST")
+    timeout = DEFAULT_REQUEST_TIMEOUT.total_seconds()
+    deadline = time.monotonic() + timeout
     try:
-        with urllib_request.urlopen(  # noqa: S310
-            req, timeout=DEFAULT_REQUEST_TIMEOUT.total_seconds()
-        ) as resp:
+        with urllib_request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            chunks = _read_until(resp, deadline)
             if resp.headers.get_content_type() == "text/event-stream":
                 # The server may keep the stream open after the response, so stop reading there.
-                lines = (line.decode("utf-8") for line in resp)
+                lines = (line.decode("utf-8") for line in _split_lines(chunks))
                 return _response_from_event_stream(lines, payload["id"])
-            raw = resp.read().decode("utf-8")
+            raw = b"".join(chunks).decode("utf-8")
     except urllib_error.HTTPError as exc:
         # Transport-level rejections (e.g. HeaderMismatch on 400) carry a JSON-RPC error body.
         try:
@@ -99,6 +102,35 @@ def _default_transport(
             raise
         return error_body
     return json.loads(raw)
+
+
+def _read_until(resp: Any, deadline: float) -> Iterator[bytes]:
+    """Yield the response body in chunks, raising TimeoutError once `deadline` passes.
+
+    urllib's timeout bounds each socket read, so a server trickling bytes (e.g. SSE keepalive
+    comments) could hold the call open forever. Each read gets only the time left instead.
+    """
+    sock = resp.fp.raw._sock
+    while not resp.isclosed():  # http.client closes it once Content-Length is read
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("MCP Events request exceeded its deadline")
+        sock.settimeout(remaining)
+        chunk = resp.read1(_READ_CHUNK_BYTES)
+        if not chunk:
+            return
+        yield chunk
+
+
+def _split_lines(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """Re-split byte chunks into lines, each keeping its trailing newline."""
+    pending = b""
+    for chunk in chunks:
+        *lines, pending = (pending + chunk).split(b"\n")
+        for line in lines:
+            yield line + b"\n"
+    if pending:
+        yield pending
 
 
 def _response_from_event_stream(lines: Iterable[str], request_id: Any) -> dict[str, Any]:

@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import time
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -359,6 +360,60 @@ def test_subscription_refresher_refreshes_earliest_deadline_first():
     refresher.refresh_due()
 
     assert names == ["example.alert0", "example.alert1", "example.alert2"]
+
+
+@pytest.mark.parametrize("count", [32, 33])
+def test_subscription_refresher_starts_every_queued_refresh_before_its_deadline(monkeypatch, count):
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    deadline = now + timedelta(minutes=2)
+    clock = [now]
+    pools: list[_FullTimeoutExecutor] = []
+
+    class _FullTimeoutExecutor:
+        """Runs tasks inline as if each took the full 30 s timeout on `max_workers` workers."""
+
+        def __init__(self, max_workers: int) -> None:
+            self.max_workers = max_workers
+            self.submitted = 0
+            pools.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+        def submit(self, fn, *args):
+            clock[0] = now + timedelta(seconds=30) * (self.submitted // self.max_workers)
+            self.submitted += 1
+            future: Future = Future()
+            future.set_result(fn(*args))
+            return future
+
+    monkeypatch.setattr("mithai.core.mcp_events.ThreadPoolExecutor", _FullTimeoutExecutor)
+    starts: list[datetime] = []
+
+    def transport(url, headers, payload):
+        starts.append(clock[0])
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
+
+    client = MCPEventsClient("https://mcp.example.com/mcp", transport=transport)
+    refresher = SubscriptionRefresher(client, now_fn=lambda: clock[0])
+    for i in range(count):
+        refresher.track(
+            SubscriptionState(
+                id=f"sub-{i}",
+                name=f"example.alert{i}",
+                callback_url="https://agent.example.com/hook",
+                secret="whsec_abc",
+                refresh_before=_iso(deadline),
+            )
+        )
+
+    assert len(refresher.refresh_due()) == count
+    assert max(starts) < deadline
+    # Starts at 0/30/60/90 s leave four batches, so only as many workers as that needs.
+    assert pools[0].max_workers == max(8, -(-count // 4))
 
 
 def test_subscription_state_repr_hides_secret():

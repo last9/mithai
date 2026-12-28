@@ -507,7 +507,9 @@ def mcp_http_server():
     """Serve one canned (status, content type, body) reply per test over real HTTP.
 
     With `hold_open` set, the body is sent without a length and the stream stays open until
-    teardown, like an SSE server that does not close after the final response.
+    teardown, like an SSE server that does not close after the final response. With `trickle`
+    set to `(count, interval)`, the body is written again every `interval` seconds, `count`
+    times, before the stream is held open.
     """
     reply: dict = {}
     seen: list[dict] = []
@@ -523,9 +525,15 @@ def mcp_http_server():
             self.send_response(reply["status"])
             self.send_header("Content-Type", reply["content_type"])
             if not reply.get("hold_open"):
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(reply.get("content_length", len(body))))
             self.end_headers()
             self.wfile.write(body)
+            count, interval = reply.get("trickle", (0, 0))
+            for _ in range(count):
+                self.wfile.flush()
+                if release.wait(timeout=interval):
+                    return
+                self.wfile.write(body)
             if reply.get("hold_open"):
                 self.wfile.flush()
                 release.wait(timeout=10)
@@ -579,6 +587,51 @@ def test_default_transport_returns_before_event_stream_closes(mcp_http_server, m
     )
 
     assert MCPEventsClient(url).events_poll("example.alert")["cursor"] == "c-1"
+
+
+@pytest.mark.parametrize(
+    "trickle",
+    [
+        pytest.param((6, 0.05), id="keepalive-every-50ms"),
+        pytest.param((0, 0), id="silent"),
+    ],
+)
+def test_default_transport_bounds_whole_event_stream_exchange(
+    mcp_http_server, monkeypatch, trickle
+):
+    # Keepalives arriving faster than the timeout must not reset it.
+    monkeypatch.setattr(
+        "mithai.core.mcp_events.DEFAULT_REQUEST_TIMEOUT", timedelta(milliseconds=100)
+    )
+    url, reply, _ = mcp_http_server
+    reply.update(
+        status=200,
+        content_type="text/event-stream",
+        hold_open=True,
+        trickle=trickle,
+        body=": keepalive\n\n",
+    )
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        MCPEventsClient(url).events_list()
+    assert time.monotonic() - started < 0.3
+
+
+def test_default_transport_bounds_slow_json_body(mcp_http_server, monkeypatch):
+    monkeypatch.setattr(
+        "mithai.core.mcp_events.DEFAULT_REQUEST_TIMEOUT", timedelta(milliseconds=100)
+    )
+    url, reply, _ = mcp_http_server
+    # Content-Length covers seven copies of a line, but one arrives every 50 ms.
+    line = '{"id": 1}  \n'
+    reply.update(status=200, content_type="application/json", body=line, trickle=(6, 0.05))
+    reply["content_length"] = len(line) * 7
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        MCPEventsClient(url).events_list()
+    assert time.monotonic() - started < 0.3
 
 
 def test_default_transport_surfaces_jsonrpc_error_from_http_400(mcp_http_server):

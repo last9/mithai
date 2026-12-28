@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import random
 import threading
 from collections.abc import Callable, Iterable
@@ -258,9 +257,9 @@ class SubscriptionRefresher:
     before the subscription lapses. A grant this refresher received is refreshed at the latest
     halfway through its lifetime, so a grant shorter than the margin is not due on every poll.
 
-    Due subscriptions are refreshed on `concurrent_refreshes` workers, raised when a deeper
-    queue would otherwise start a request at or after its deadline, assuming every request
-    takes the full `request_timeout`.
+    Due subscriptions are refreshed on at most `concurrent_refreshes` workers. To keep that
+    cap, a subscription comes due earlier by the time it would queue behind every subscription
+    with an earlier deadline, assuming every request takes the full `request_timeout`.
     """
 
     def __init__(
@@ -294,8 +293,8 @@ class SubscriptionRefresher:
         self._subscriptions.pop(subscription_id, None)
         self._granted_at.pop(subscription_id, None)
 
-    def _due_deadline(self, state: SubscriptionState, now: datetime) -> datetime | None:
-        """Return the deadline of a subscription due for refresh, or None if it is not due."""
+    def _deadline(self, state: SubscriptionState) -> datetime | None:
+        """Return the subscription's refresh deadline, or None if its grant never expires."""
         if state.refresh_before is None:
             return None
         deadline = _parse_iso8601(state.refresh_before)
@@ -307,44 +306,70 @@ class SubscriptionRefresher:
                 state.id,
             )
             return _EARLIEST
-        lead = self._refresh_margin
-        granted_at = self._granted_at.get(state.id)
-        if granted_at is not None:
-            lead = min(lead, (deadline - granted_at) / 2)
-        return deadline if now >= deadline - lead else None
+        return deadline
 
-    def _worker_count(self, deadlines: list[datetime], now: datetime) -> int:
-        """Return the workers needed so each queued request starts before its deadline.
+    def _lead(self, sub_id: str, deadline: datetime) -> timedelta:
+        """Return how long before `deadline` a lone refresh of `sub_id` becomes due."""
+        granted_at = self._granted_at.get(sub_id)
+        if granted_at is None:
+            return self._refresh_margin
+        return min(self._refresh_margin, (deadline - granted_at) / 2)
 
-        `deadlines` is the queue in order. With W workers and every request taking the full
-        `request_timeout` T, the request at position i starts at now + (i // W) * T. A deadline
-        that has already passed cannot be met, so it does not add workers.
+    def _queue_wait(self, position: int) -> timedelta:
+        """Return the worst-case wait before the request at `position` gets a worker.
+
+        With W workers and every request taking the full `request_timeout` T, the request at
+        position i starts (i // W) * T after the first.
         """
-        workers = min(len(deadlines), self._concurrent_refreshes)
-        for position, deadline in enumerate(deadlines):
-            remaining = deadline - now
-            if remaining <= timedelta(0):
-                continue
-            # Batches can start at 0, T, 2T, ... strictly before the deadline.
-            batches = math.ceil(remaining / self._request_timeout)
-            workers = max(workers, math.ceil((position + 1) / batches))
-        return workers
+        return (position // self._concurrent_refreshes) * self._request_timeout
 
-    def refresh_due(self) -> list[str]:
-        """Refresh subscriptions within `refresh_margin` of `refreshBefore`, blocking until done.
+    def _due(self, now: datetime) -> list[tuple[datetime, str, SubscriptionState]]:
+        """Return the subscriptions due for refresh, earliest deadline first.
 
-        Due subscriptions are refreshed concurrently, earliest deadline first, so one slow
-        server response does not push the others past their deadlines.
+        Each subscription's lead is extended by the time it would queue behind every
+        subscription with an earlier deadline, so a deep queue starts early instead of
+        needing more workers than `concurrent_refreshes`.
         """
-        now = self._now()
-        due = sorted(
+        scheduled = sorted(
             (deadline, sub_id, state)
             for sub_id, state in list(self._subscriptions.items())
-            if (deadline := self._due_deadline(state, now)) is not None
+            if (deadline := self._deadline(state)) is not None
         )
+        return [
+            (deadline, sub_id, state)
+            for position, (deadline, sub_id, state) in enumerate(scheduled)
+            if deadline - now <= self._lead(sub_id, deadline) + self._queue_wait(position)
+        ]
+
+    def _warn_if_late(self, deadlines: list[datetime], now: datetime) -> None:
+        """Log when the worker cap leaves queued requests unable to start before deadline."""
+        late = sum(
+            1
+            for position, deadline in enumerate(deadlines)
+            if now < deadline <= now + self._queue_wait(position)
+        )
+        if late:
+            logger.warning(
+                "%d of %d due MCP event subscriptions may start refreshing after their deadline "
+                "with %d concurrent refreshes",
+                late,
+                len(deadlines),
+                self._concurrent_refreshes,
+            )
+
+    def refresh_due(self) -> list[str]:
+        """Refresh due subscriptions (see `_due`), blocking until done.
+
+        Due subscriptions are refreshed on at most `concurrent_refreshes` workers, earliest
+        deadline first, so one slow server response does not push the others past their
+        deadlines.
+        """
+        now = self._now()
+        due = self._due(now)
         if not due:
             return []
-        workers = self._worker_count([deadline for deadline, _, _ in due], now)
+        self._warn_if_late([deadline for deadline, _, _ in due], now)
+        workers = min(len(due), self._concurrent_refreshes)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 (sub_id, state, pool.submit(self._refresh, state)) for _, sub_id, state in due

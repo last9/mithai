@@ -362,40 +362,50 @@ def test_subscription_refresher_refreshes_earliest_deadline_first():
     assert names == ["example.alert0", "example.alert1", "example.alert2"]
 
 
-@pytest.mark.parametrize("count", [32, 33])
-def test_subscription_refresher_starts_every_queued_refresh_before_its_deadline(monkeypatch, count):
-    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
-    deadline = now + timedelta(minutes=2)
-    clock = [now]
+class _FullTimeoutExecutor:
+    """Runs tasks inline as if each took the full 30 s timeout on `max_workers` workers.
+
+    Task k starts `(k // max_workers) * 30 s` after the pool opens, and the clock is left at the
+    end of the last batch when the pool closes.
+    """
+
+    def __init__(self, clock: list[datetime], pools: list, max_workers: int) -> None:
+        self.clock = clock
+        self.opened_at = clock[0]
+        self.max_workers = max_workers
+        self.submitted = 0
+        pools.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        batches = -(-self.submitted // self.max_workers)
+        self.clock[0] = self.opened_at + timedelta(seconds=30) * batches
+
+    def submit(self, fn, *args):
+        self.clock[0] = self.opened_at + timedelta(seconds=30) * (
+            self.submitted // self.max_workers
+        )
+        self.submitted += 1
+        future: Future = Future()
+        future.set_result(fn(*args))
+        return future
+
+
+def _full_timeout_refresher(monkeypatch, count: int, deadline: datetime, clock: list[datetime]):
+    """Track `count` subscriptions due at `deadline`; each refresh is granted another hour."""
     pools: list[_FullTimeoutExecutor] = []
-
-    class _FullTimeoutExecutor:
-        """Runs tasks inline as if each took the full 30 s timeout on `max_workers` workers."""
-
-        def __init__(self, max_workers: int) -> None:
-            self.max_workers = max_workers
-            self.submitted = 0
-            pools.append(self)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc_info):
-            return None
-
-        def submit(self, fn, *args):
-            clock[0] = now + timedelta(seconds=30) * (self.submitted // self.max_workers)
-            self.submitted += 1
-            future: Future = Future()
-            future.set_result(fn(*args))
-            return future
-
-    monkeypatch.setattr("mithai.core.mcp_events.ThreadPoolExecutor", _FullTimeoutExecutor)
-    starts: list[datetime] = []
+    monkeypatch.setattr(
+        "mithai.core.mcp_events.ThreadPoolExecutor",
+        lambda max_workers: _FullTimeoutExecutor(clock, pools, max_workers),
+    )
+    first_starts: dict[str, datetime] = {}
 
     def transport(url, headers, payload):
-        starts.append(clock[0])
-        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": None}}
+        first_starts.setdefault(payload["params"]["name"], clock[0])
+        grant = _iso(clock[0] + timedelta(hours=1))
+        return {"jsonrpc": "2.0", "id": payload["id"], "result": {"refreshBefore": grant}}
 
     client = MCPEventsClient("https://mcp.example.com/mcp", transport=transport)
     refresher = SubscriptionRefresher(client, now_fn=lambda: clock[0])
@@ -409,11 +419,41 @@ def test_subscription_refresher_starts_every_queued_refresh_before_its_deadline(
                 refresh_before=_iso(deadline),
             )
         )
+    return refresher, pools, first_starts
 
-    assert len(refresher.refresh_due()) == count
-    assert max(starts) < deadline
-    # Starts at 0/30/60/90 s leave four batches, so only as many workers as that needs.
-    assert pools[0].max_workers == max(8, -(-count // 4))
+
+@pytest.mark.parametrize("count", [1, 8, 9, 32, 33, 100])
+@pytest.mark.parametrize("horizon", [timedelta(minutes=10), timedelta(hours=1)])
+def test_subscription_refresher_starts_queued_refreshes_early_within_worker_cap(
+    monkeypatch, count, horizon
+):
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    deadline = now + horizon
+    clock = [now]
+    refresher, pools, first_starts = _full_timeout_refresher(monkeypatch, count, deadline, clock)
+
+    # Poll every 15 s, as `run_forever` does, with every request taking the full 30 s timeout.
+    while len(first_starts) < count and clock[0] < deadline:
+        refresher.refresh_due()
+        clock[0] += timedelta(seconds=15)
+
+    assert len(first_starts) == count
+    assert max(first_starts.values()) < deadline
+    assert max(pool.max_workers for pool in pools) <= 8
+
+
+def test_subscription_refresher_keeps_worker_cap_when_deadlines_cannot_be_met(monkeypatch, caplog):
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    clock = [now]
+    refresher, pools, first_starts = _full_timeout_refresher(
+        monkeypatch, 100, now + timedelta(seconds=1), clock
+    )
+
+    with caplog.at_level("WARNING", logger="mithai.core.mcp_events"):
+        assert len(refresher.refresh_due()) == 100
+
+    assert [pool.max_workers for pool in pools] == [8]
+    assert "92 of 100" in caplog.text
 
 
 def test_subscription_state_repr_hides_secret():

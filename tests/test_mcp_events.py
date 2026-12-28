@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -200,3 +202,101 @@ def test_subscription_refresher_refreshes_only_due_subscriptions():
     # The refresh re-sends the subscription key; the server-derived id is never input.
     assert "id" not in calls[0]["payload"]["params"]
     assert calls[0]["payload"]["params"]["name"] == "example.alert"
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _state(refresh_before: str | None, **kwargs) -> SubscriptionState:
+    return SubscriptionState(
+        id="sub-1",
+        name="example.alert",
+        callback_url="https://agent.example.com/hook",
+        secret="whsec_abc",
+        refresh_before=refresh_before,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("seconds_left", "due"),
+    [(61, False), (60, True), (59, True), (-1, True)],
+)
+def test_subscription_refresher_refreshes_ahead_of_refresh_before(seconds_left, due):
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    calls: list[dict] = []
+    client = _client(calls, {"id": "sub-1", "refreshBefore": _iso(now + timedelta(hours=1))})
+    refresher = SubscriptionRefresher(
+        client, now_fn=lambda: now, refresh_margin=timedelta(seconds=60)
+    )
+    refresher.track(_state(_iso(now + timedelta(seconds=seconds_left))))
+
+    assert refresher.refresh_due() == (["sub-1"] if due else [])
+
+
+def test_subscription_refresher_refreshes_unparseable_deadline():
+    calls: list[dict] = []
+    refresher = SubscriptionRefresher(_client(calls, {"refreshBefore": None}))
+    refresher.track(_state("not-a-timestamp"))
+
+    assert refresher.refresh_due() == ["sub-1"]
+
+
+def test_subscription_refresher_resends_and_advances_cursor():
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    calls: list[dict] = []
+    client = _client(
+        calls, {"id": "sub-1", "refreshBefore": _iso(now + timedelta(hours=1)), "cursor": "c-2"}
+    )
+    refresher = SubscriptionRefresher(client, now_fn=lambda: now)
+    state = _state(_iso(now), cursor="c-1", ttl_ms=3600000)
+    refresher.track(state)
+
+    refresher.refresh_due()
+
+    assert calls[0]["payload"]["params"]["cursor"] == "c-1"
+    assert calls[0]["payload"]["params"]["ttlMs"] == 3600000
+    assert state.cursor == "c-2"
+    assert state.refresh_before == _iso(now + timedelta(hours=1))
+
+
+def test_subscription_refresher_stops_refreshing_after_no_expiry_grant():
+    now = datetime(2026, 12, 28, 10, 0, 0, tzinfo=timezone.utc)
+    calls: list[dict] = []
+    client = _client(calls, {"id": "sub-1", "refreshBefore": None, "cursor": None})
+    refresher = SubscriptionRefresher(client, now_fn=lambda: now)
+    state = _state(_iso(now), no_expiry=True)
+    refresher.track(state)
+
+    assert refresher.refresh_due() == ["sub-1"]
+    assert calls[0]["payload"]["params"]["ttlMs"] is None
+    assert state.refresh_before is None
+    assert refresher.refresh_due() == []
+    assert len(calls) == 1
+
+
+def test_subscription_state_repr_hides_secret():
+    assert "whsec_abc" not in repr(_state(None))
+
+
+async def test_subscription_refresher_runs_refresh_off_the_event_loop():
+    loop_thread = threading.current_thread()
+    refresh_threads: list[threading.Thread] = []
+    stop = asyncio.Event()
+
+    def transport(url, headers, payload):
+        refresh_threads.append(threading.current_thread())
+        return {"jsonrpc": "2.0", "id": 1, "result": {"refreshBefore": None}}
+
+    client = MCPEventsClient("https://mcp.example.com/mcp", transport=transport)
+    refresher = SubscriptionRefresher(client, jitter_seconds=0)
+    refresher.track(_state("2000-01-01T00:00:00Z"))
+
+    task = asyncio.create_task(refresher.run_forever(stop, poll_interval_seconds=0.01))
+    while not refresh_threads:
+        await asyncio.sleep(0.01)
+    stop.set()
+    await task
+
+    assert refresh_threads[0] is not loop_thread

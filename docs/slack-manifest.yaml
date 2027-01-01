@@ -17,7 +17,6 @@ oauth_config:
       - channels:history        # read messages in public channels
       - groups:history          # read messages in private channels
       - im:history              # read direct messages
-      - mpim:history            # read group direct messages
 
       # Read metadata
       - channels:read           # list channels and get channel info
@@ -39,7 +38,8 @@ settings:
       - message.channels        # messages in public channels (if respond: all)
       - message.groups          # messages in private channels (if respond: all)
       - message.im              # direct messages
-      - message.mpim            # group direct messages
+      - app_uninstalled         # remove workspace installation on uninstall
+      - tokens_revoked          # remove workspace installation on token revocation
 
   interactivity:
     is_enabled: true            # required for Approve/Deny buttons
